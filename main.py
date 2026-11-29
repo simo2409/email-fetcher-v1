@@ -17,6 +17,7 @@ import mimetypes
 import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -31,7 +32,24 @@ from googleapiclient.errors import HttpError
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 BASE_DIR = Path(__file__).parent
+IMPORT_LOG = BASE_DIR / "import.log"
+OUT_COUNT = BASE_DIR / "out_count.txt"
 _LLMWIKI_CONFIG_DIR = Path.home() / ".config" / "llmwiki" / "obs-llmwiki-simone-personal-v1"
+
+
+def reset_import_tracker() -> None:
+    """Remove previous import.log/out_count.txt so only the last run remains."""
+    if IMPORT_LOG.exists():
+        IMPORT_LOG.unlink()
+    if OUT_COUNT.exists():
+        OUT_COUNT.unlink()
+
+
+def log_operation(message: str) -> None:
+    """Print to stdout and append to import.log."""
+    print(message)
+    with IMPORT_LOG.open("a", encoding="utf-8") as f:
+        f.write(message + "\n")
 
 _LOCAL_CREDENTIALS_FILE = BASE_DIR / "credentials.json"
 _LOCAL_TOKEN_FILE = BASE_DIR / "token.json"
@@ -386,7 +404,7 @@ def save_email(
         if fetch_links:
             save_links_as_markdown(body["html"], folder)
 
-    print(f"  {label} Saved: {stem}")
+    log_operation(f"  {label} Saved: {stem}")
 
 
 # ---------------------------------------------------------------------------
@@ -455,30 +473,18 @@ def list_messages(service, query: str, max_results: int | None) -> list[dict]:
 # Per-search runner
 # ---------------------------------------------------------------------------
 
-def run_search(search: dict, service) -> None:
+def run_search(search: dict, service) -> int:
     sender: str = search["sender"]
     max_results: int | None = search.get("max_results") or None
-    output_dir = resolve_output_path(search.get("output_path", "emails"))
+    output_dir = resolve_output_path(search.get("output_path", "emails")).resolve()
     save_json: bool = search.get("save_json", True)
     save_html: bool = search.get("save_html", True)
     fetch_links: bool = search.get("fetch_links", False)
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"\n{'─' * 60}")
-    print(f"Sender      : {sender}")
-    print(f"Max results : {max_results or 'unlimited'}")
-    print(f"Output      : {output_dir}")
-    print(f"Save        : {'json ' if save_json else ''}{'html ' if save_html else ''}{'links' if fetch_links else ''}")
-    print(f"{'─' * 60}")
-
     messages = list_messages(service, f"from:{sender}", max_results)
     total = len(messages)
-    if total == 0:
-        print("No emails found.")
-        return
-
-    print(f"Found {total} email(s). Checking existing files...")
     saved = build_saved_index(output_dir)
     skipped = fetched = 0
 
@@ -499,7 +505,13 @@ def run_search(search: dict, service) -> None:
         save_email(msg, service, output_dir, label, save_json, save_html, fetch_links)
         fetched += 1
 
-    print(f"\nDone. {fetched} processed, {skipped} skipped.")
+    log_operation("\n─── [GMAIL] ──────────────────────────────────────────")
+    log_operation(f"Source: {sender}")
+    log_operation(f"Output: {output_dir}")
+    log_operation(f"Max results or limit date: {max_results or 'unlimited'}")
+    log_operation("──────────────────────────────────────────────────────")
+    log_operation(f"Results: {total} found | {fetched} to import | {skipped} skipped")
+    return fetched
 
 
 # ---------------------------------------------------------------------------
@@ -507,12 +519,19 @@ def run_search(search: dict, service) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    reset_import_tracker()
     searches = load_config()
     creds = authenticate()
     service = build("gmail", "v1", credentials=creds)
 
+    total_imported = 0
+    log_operation(f"Import started at {datetime.now().isoformat()}")
     for search in searches:
-        run_search(search, service)
+        total_imported += run_search(search, service)
+
+    OUT_COUNT.write_text(str(total_imported), encoding="utf-8")
+    log_operation(f"\nImport finished. Total new items imported: {total_imported}")
+    log_operation(f"Count written to {OUT_COUNT}")
 
 
 if __name__ == "__main__":
